@@ -11,58 +11,86 @@ jobs:
         run: |
           set -e
           curl -sL -o bitget.crx -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx2,crx3&x=id%3Djiidiaalihmmhddjgbnbgdfflelocpak%26installsource%3Dondemand%26uc"
-          ls -la bitget.crx
-          file bitget.crx
-          head -c 16 bitget.crx | od -A d -t x1
+          ls -la bitget.crx; file bitget.crx
       - name: unpack CRX3 + inventory
         run: |
           set -e
+          mkdir -p out ext
           python3 - <<'PY'
           import struct
           d=open('bitget.crx','rb').read()
           assert d[:4]==b'Cr24', d[:4]
           ver=struct.unpack('<I', d[4:8])[0]
-          print('CRX version:', ver)
-          if ver==3:
-              hlen=struct.unpack('<I', d[8:12])[0]
-              off=12+hlen
-          else:
-              klen,plen=struct.unpack('<II', d[8:16])
-              off=16+klen+plen
-          print('zip offset:', off, 'total:', len(d))
+          hlen=struct.unpack('<I', d[8:12])[0] if ver==3 else None
+          off=12+hlen if ver==3 else 16+struct.unpack('<II', d[8:16])[0]+struct.unpack('<II', d[8:16])[1]
+          print('CRX version:', ver, 'zip offset:', off, 'total:', len(d))
           open('ext.zip','wb').write(d[off:])
           PY
-          mkdir -p ext && cd ext && unzip -o -q ../ext.zip && ls | head -30 && echo "--- file count:" && find . -type f | wc -l && du -sh .
-      - name: manifest + key configs
+          cd ext && unzip -o -q ../ext.zip
+          find . -type f | wc -l | tee ../out/filecount.txt
+          du -sh . | tee ../out/dusize.txt
+          find . -type f -printf "%s %p\n" | sort -rn | head -20 | tee ../out/largest.txt
+          cp manifest.json ../out/manifest.json
+          echo OK
+      - name: bounded pattern scan (python, truncated context)
         run: |
-          cd ext
-          echo "=== manifest.json ==="; cat manifest.json
-          echo "=== top-level ==="; ls -la
-          echo "=== js files ==="; find . -name "*.js" | head -80
-      - name: targeted greps (signing / messaging / secrets)
-        run: |
-          cd ext
-          echo "=== onMessageExternal ==="; grep -rn "onMessageExternal" --include="*.js" . | head -20
-          echo "=== addEventListener message / postMessage ==="; grep -rn "addEventListener(['\"]message\|postMessage(" --include="*.js" . | head -40
-          echo "=== isBitKeep ==="; grep -rn "isBitKeep" --include="*.js" . | head -20
-          echo "=== externally_connectable ==="; grep -rn "externally_connectable" -A 8 manifest.json
-          echo "=== mnemonic/privateKey storage ==="; grep -rniE "mnemonic|privateKey|private_key|seedPhrase" --include="*.js" . | grep -viE "test|mock|example|//" | head -40
-          echo "=== chrome.storage ==="; grep -rn "chrome\.storage\|browser\.storage" --include="*.js" . | head -30
-          echo "=== eval / Function( ==="; grep -rnE "eval\(|new Function\(" --include="*.js" . | grep -v "vendor-" | head -20
-          echo "=== eth_sendTransaction / personal_sign / signTypedData ==="; grep -rnE "eth_sendTransaction|personal_sign|eth_sign|signTypedData|eth_signTypedData" --include="*.js" . | head -30
-          echo "=== clipboard ==="; grep -rn "clipboard" --include="*.js" . | head -20
-          echo "=== sendBeacon / WebSocket ==="; grep -rnE "sendBeacon|new WebSocket" --include="*.js" . | head -20
-      - name: semgrep javascript
+          python3 - <<'PY'
+          import re, os, json
+          root='ext'
+          pats={
+           'onMessageExternal': r'onMessageExternal',
+           'onMessage_addListener': r'chrome\.runtime\.onMessage\.addListener|browser\.runtime\.onMessage\.addListener',
+           'postMessage_send': r'\.postMessage\(',
+           'message_event_listener': r"addEventListener\(\s*['\"]message['\"]",
+           'isBitKeep': r'isBitKeep',
+           'origin_check': r'event\.origin|e\.origin|sender\.origin|sender\.url|origin\s*===|origin\s*!==',
+           'externally_connectable_use': r'sender\.id|chrome\.runtime\.id',
+           'mnemonic': r'mnemonic',
+           'privateKey': r'privateKey|private_key',
+           'seedPhrase': r'seedPhrase|seed_phrase',
+           'chrome_storage_set': r'chrome\.storage\.(local|sync|session)\.set|browser\.storage\.(local|sync)\.set',
+           'chrome_storage_get': r'chrome\.storage\.(local|sync|session)\.get',
+           'eval_function': r'\beval\(|new Function\(',
+           'innerHTML': r'\.innerHTML\s*=',
+           'sendTransaction': r'eth_sendTransaction|personal_sign|eth_sign\b|signTypedData|eth_signTypedData|eth_requestAccounts|wallet_requestPermissions',
+           'clipboard_read': r'clipboard\.readText|execCommand\(\s*[\'"]paste',
+           'sendBeacon': r'sendBeacon',
+           'websocket': r'new WebSocket\(',
+           'approval_popup': r'approval|confirmTransaction|signMessage|requestApproval',
+          }
+          out={}
+          for name, pat in pats.items():
+              rx=re.compile(pat)
+              hits=[]
+              for dp,_,fns in os.walk(root):
+                  for fn in fns:
+                      if not fn.endswith('.js'): continue
+                      p=os.path.join(dp,fn)
+                      if 'vendor-' in fn: continue
+                      try: t=open(p,encoding='utf-8',errors='replace').read()
+                      except Exception: continue
+                      for m in rx.finditer(t):
+                          s=max(0,m.start()-120); e=min(len(t),m.end()+180)
+                          ctx=t[s:e].replace('\n',' ')[:300]
+                          hits.append(f"{p}:{ctx}")
+                          if len(hits)>=25: break
+                      if len(hits)>=25: break
+              out[name]=hits
+              print(f"== {name}: {len(hits)}")
+              for h in hits[:8]: print('   ', h[:300])
+          json.dump(out, open('out/pattern_hits.json','w'), indent=1)
+          PY
+      - name: semgrep on core files only
         continue-on-error: true
         run: |
-          pip install -q semgrep 2>&1 | tail -2
-          cd ext && semgrep --config p/javascript --json -o ../semgrep-js.json . || echo "semgrep exit $?"
-          python3 -c "import json; d=json.load(open('../semgrep-js.json')); print('findings:', len(d.get('results',[]))); [print(r['check_id'], r['path'], r['start']['line']) for r in d.get('results',[])[:40]]"
+          pip install -q semgrep 2>&1 | tail -1
+          cd ext
+          ls static/js/background.js static/js/contentscript.js static/js/popup.js
+          semgrep --config p/javascript --json -o ../out/semgrep-core.json static/js/background.js static/js/contentscript.js static/js/popup.js static/js/3333.js || echo "semgrep exit $?"
+          python3 -c "import json; d=json.load(open('../out/semgrep-core.json')); print('findings:', len(d.get('results',[]))); [print(r['check_id'], r['path'], r['start']['line'], r.get('extra',{}).get('message','')[:120]) for r in d.get('results',[])[:30]]"
       - name: upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ext-analysis
-          path: |
-            ext/manifest.json
-            semgrep-js.json
+          name: ext-analysis-v2
+          path: out/
           retention-days: 30
