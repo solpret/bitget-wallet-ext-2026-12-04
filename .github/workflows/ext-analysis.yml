@@ -1,0 +1,68 @@
+name: ext-analysis
+on:
+  push:
+    paths: ['.github/workflows/ext-analysis.yml']
+  workflow_dispatch:
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: download CRX v2.21.14
+        run: |
+          set -e
+          curl -sL -o bitget.crx -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0&acceptformat=crx2,crx3&x=id%3Djiidiaalihmmhddjgbnbgdfflelocpak%26installsource%3Dondemand%26uc"
+          ls -la bitget.crx
+          file bitget.crx
+          head -c 16 bitget.crx | od -A d -t x1
+      - name: unpack CRX3 + inventory
+        run: |
+          set -e
+          python3 - <<'PY'
+          import struct
+          d=open('bitget.crx','rb').read()
+          assert d[:4]==b'Cr24', d[:4]
+          ver=struct.unpack('<I', d[4:8])[0]
+          print('CRX version:', ver)
+          if ver==3:
+              hlen=struct.unpack('<I', d[8:12])[0]
+              off=12+hlen
+          else:
+              klen,plen=struct.unpack('<II', d[8:16])
+              off=16+klen+plen
+          print('zip offset:', off, 'total:', len(d))
+          open('ext.zip','wb').write(d[off:])
+          PY
+          mkdir -p ext && cd ext && unzip -o -q ../ext.zip && ls | head -30 && echo "--- file count:" && find . -type f | wc -l && du -sh .
+      - name: manifest + key configs
+        run: |
+          cd ext
+          echo "=== manifest.json ==="; cat manifest.json
+          echo "=== top-level ==="; ls -la
+          echo "=== js files ==="; find . -name "*.js" | head -80
+      - name: targeted greps (signing / messaging / secrets)
+        run: |
+          cd ext
+          echo "=== onMessageExternal ==="; grep -rn "onMessageExternal" --include="*.js" . | head -20
+          echo "=== addEventListener message / postMessage ==="; grep -rn "addEventListener(['\"]message\|postMessage(" --include="*.js" . | head -40
+          echo "=== isBitKeep ==="; grep -rn "isBitKeep" --include="*.js" . | head -20
+          echo "=== externally_connectable ==="; grep -rn "externally_connectable" -A 8 manifest.json
+          echo "=== mnemonic/privateKey storage ==="; grep -rniE "mnemonic|privateKey|private_key|seedPhrase" --include="*.js" . | grep -viE "test|mock|example|//" | head -40
+          echo "=== chrome.storage ==="; grep -rn "chrome\.storage\|browser\.storage" --include="*.js" . | head -30
+          echo "=== eval / Function( ==="; grep -rnE "eval\(|new Function\(" --include="*.js" . | grep -v "vendor-" | head -20
+          echo "=== eth_sendTransaction / personal_sign / signTypedData ==="; grep -rnE "eth_sendTransaction|personal_sign|eth_sign|signTypedData|eth_signTypedData" --include="*.js" . | head -30
+          echo "=== clipboard ==="; grep -rn "clipboard" --include="*.js" . | head -20
+          echo "=== sendBeacon / WebSocket ==="; grep -rnE "sendBeacon|new WebSocket" --include="*.js" . | head -20
+      - name: semgrep javascript
+        continue-on-error: true
+        run: |
+          pip install -q semgrep 2>&1 | tail -2
+          cd ext && semgrep --config p/javascript --json -o ../semgrep-js.json . || echo "semgrep exit $?"
+          python3 -c "import json; d=json.load(open('../semgrep-js.json')); print('findings:', len(d.get('results',[]))); [print(r['check_id'], r['path'], r['start']['line']) for r in d.get('results',[])[:40]]"
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext-analysis
+          path: |
+            ext/manifest.json
+            semgrep-js.json
+          retention-days: 30
